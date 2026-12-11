@@ -296,7 +296,7 @@ delegation:
 | `provider.py` | The backend class. `task_parameters()` adds the `route` field to the schema, `route_task()` turns a spec into a route dict, `get_catalog()` caches the catalog. |
 | `catalog.py` | The catalog and the resolver: which providers and models exist, which ones your picker shows, and how a fuzzy spec maps to exactly one of them. Most of the logic lives here. |
 | `discovery.py` | The `dynamic_delegation_models` tool: `list`, `models`, `search`, `check`, `refresh`. |
-| `tests/test_dynamic.py` | 28 tests. The core-integration cases skip when Hermes is not importable. |
+| `tests/test_dynamic.py` | 37 tests. The core-integration cases skip when Hermes is not importable. |
 | `docs/internals.md` | The deep dive: call chain, the seam we avoided, resolver scoring, filter semantics. |
 | `README.md`, `LICENSE` | This file, and MIT. |
 
