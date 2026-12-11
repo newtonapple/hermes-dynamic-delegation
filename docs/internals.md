@@ -66,14 +66,14 @@ alone while its siblings run.
 Two stages: build a catalog once per TTL, then resolve one string against it per task.
 
 ```
-build_catalog()                      once per catalog_ttl_seconds
+build_catalog()                      once per input fingerprint, TTL is an upper bound
   config.yaml providers:<name>.models      hand-maintained; carries context length and vision
   custom:<base_url>#<fingerprint>          the live endpoint catalog, what the picker shows
   authenticated catalog providers          provider_models_cache.json, then the static catalog
       |
-  apply_desktop_filter()               visible-models, known-models fall-through, model-presets
-      |
-  ProviderEntry list, cached, keyed on the settings that shape it
+  apply_desktop_filter()               visible-models, known-models fall-through, model-presets,
+      |                                new-provider inclusion, stale-provider routability
+  ProviderEntry list, cached, keyed on the settings and catalog input fingerprint
 
 resolve(spec, catalog)               per task
   "fireworks glm-5p3-flash@high+fast"
@@ -115,9 +115,33 @@ curation, so it falls through to visible. That mirrors the rule the Desktop stor
 `apps/desktop/src/store/model-visibility.ts`, and keeps a new release from silently making a model
 unroutable.
 
+A whole provider can be new too. If a discovered provider has no visible and no known entries, it has
+not been offered in the picker yet, so all of its discovered models stay visible. A provider with
+known entries but no visible ones was judged and hidden, and stays hidden. A provider that remains
+only in `visible-models` after its plugin was removed is never trusted on that entry alone; it is
+added only when `provider_is_routable()` resolves credentials for it. This keeps a removed provider
+from reappearing as a dead route.
+
+Discovery is authoritative for a provider it found. Visible model ids that discovery no longer
+returns are not appended back, so a model removed by a provider refresh disappears. The provider
+cache file is read directly, including an explicit empty list, rather than falling back to a TTL
+snapshot that could resurrect it.
+
 `visible-models` has no Python reader in Hermes core. It is written and consumed by the Desktop app
 and persisted into `ui-preferences.json`, which is a machine-level file. This plugin is the only
 consumer that applies it to subagent routing, and it does so on every surface, CLI included.
+
+## Catalog freshness
+
+`catalog_inputs_fingerprint()` stats the files that can change routing without a process restart:
+the profile's `provider_models_cache.json`, `config.yaml` and `.env`, the machine-level
+`ui-preferences.json`, and the plugin directories. The catalog cache key includes that tuple, so a
+refresh invalidates it immediately even when `catalog_ttl_seconds` has not expired. `force=True` on
+`dynamic_delegation_models(action="refresh")` remains available for an explicit rebuild.
+
+This covers model additions and removals for an already loaded provider, including `agy`. It does not
+load provider-plugin code: installing or removing a provider plugin still changes what Hermes has
+registered in the process.
 
 ## Model discovery sources
 
@@ -125,15 +149,17 @@ consumer that applies it to subagent routing, and it does so on every surface, C
 |---|---|---|
 | `config.yaml providers.<name>.models` | ids, context length, vision | hand-maintained, goes stale |
 | `provider_models_cache.json` key `custom:<base_url>#<fp>` | ids | the live endpoint catalog, what the Desktop picker shows |
-| `provider_models_cache.json` key `<provider>` | ids | credential-fingerprinted, TTL 1h, 7d stale-while-revalidate |
+| `provider_models_cache.json` key `<provider>` | ids | authoritative refresh result, including removals and explicit empty |
 | `static_catalog(provider)` | ids | Hermes' built-in list, no network |
 
 `cached_provider_model_ids(..., non_blocking=True)` returns nothing once an entry is stale, which
-would silently drop whole providers, so the cache file is read directly as a fallback.
+would silently drop whole providers, so the cache file is read directly and first. An explicit empty
+list is kept empty instead of falling back.
 
 ## Tests
 
-28 tests. The core-integration cases import real core functions
+35 tests. The catalog freshness, new-provider, removed-provider and removed-model cases run with
+fixture stores. The core-integration cases import real core functions
 (`_declared_parameters`, `_param_error`, `_check_backend_effort`, `_clean_route`,
 `DynamicDelegationProvider.route_task`) and skip when Hermes is not importable. The Desktop-filter
 cases write a fixture `ui-preferences.json` into a temp `HERMES_HOME`, so they never read the

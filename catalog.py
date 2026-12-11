@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import difflib
 import logging
+import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -153,11 +154,50 @@ def _config_custom_providers() -> list[ProviderEntry]:
     return entries
 
 
+def _hermes_home() -> Path:
+    """The active profile home. Provider caches are per profile; UI preferences are machine-level."""
+    return Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes"))).expanduser()
+
+
+def _machine_root() -> Path:
+    """Core maps ``<root>/profiles/<name>`` back to ``<root>`` for machine-level stores."""
+    home = _hermes_home()
+    return home.parent.parent if home.parent.name.lower() == "profiles" else home
+
+
+def _stat_token(path: Path) -> tuple[str, int, int]:
+    try:
+        stat = path.stat()
+    except OSError:
+        return (str(path), 0, 0)
+    return (str(path), stat.st_mtime_ns, stat.st_size)
+
+
+def catalog_inputs_fingerprint() -> tuple[tuple[str, int, int], ...]:
+    """Freshness token for every input that can add, remove or rename a route.
+
+    The model cache is written by Hermes' model-list refresh (including ``agy``), the UI store by
+    the Desktop picker, config.yaml by provider edits, and the plugin directories by provider
+    install/removal. A change in any of them must invalidate the in-process catalog without a
+    Hermes restart.
+    """
+    home = _hermes_home()
+    root = _machine_root()
+    paths = (
+        home / "provider_models_cache.json",
+        root / "ui-preferences.json",
+        home / "config.yaml",
+        home / ".env",
+        home / "plugins",
+        home / "plugins" / "model-providers",
+    )
+    return tuple(_stat_token(path) for path in paths)
+
+
 def _read_models_cache() -> dict:
     import json
-    import os
 
-    path = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes"))) / "provider_models_cache.json"
+    path = _hermes_home() / "provider_models_cache.json"
     try:
         data = json.loads(path.read_text())
     except Exception:
@@ -205,7 +245,6 @@ def _ui_values() -> dict:
     """`values` from the machine's UI-preferences store — the same file the Desktop app writes.
     Prefers core's lock-aware reader; falls back to a plain read for a Hermes without it."""
     import json
-    import os
 
     try:
         from hermes_cli.ui_preferences import read_preferences
@@ -222,9 +261,7 @@ def _ui_values() -> dict:
     # Core maps a profile home (<root>/profiles/<name>) up to <root>, so every profile one process
     # serves reads one machine-level store. Mirror that rule here, or a profile home would look for a
     # file that does not exist.
-    home = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes"))).expanduser()
-    root = home.parent.parent if home.parent.name.lower() == "profiles" else home
-    path = root / "ui-preferences.json"
+    path = _machine_root() / "ui-preferences.json"
     try:
         data = json.loads(path.read_text())
     except (OSError, ValueError) as exc:
@@ -315,25 +352,32 @@ def _visible_for(entry: ProviderEntry, visible: dict[str, set[str]]) -> set[str]
 
 def apply_desktop_filter(entries: list[ProviderEntry]) -> list[ProviderEntry]:
     """Narrow the catalog to the models the user shows in the Desktop picker, and attach their
-    per-model effort/tier presets. Providers the picker lists but discovery missed are added."""
+    per-model effort/tier presets. A provider with no visible and no known entries is new and keeps
+    its whole discovered list. A visible provider discovery missed is added only when core can still
+    resolve credentials for it, so removed providers cannot linger as dead routes."""
     visible = desktop_visible_models()
     if not visible:
         return entries
     known_all = desktop_known_models()
     presets = desktop_model_presets()
-    seen: dict[str, ProviderEntry] = {e.id.lower(): e for e in entries}
+    seen: dict[str, ProviderEntry] = {}
     kept: list[ProviderEntry] = []
     for entry in entries:
         allowed = _visible_for(entry, visible)
+        judged = _visible_for(entry, known_all)
         if not allowed:
-            continue
+            # A provider absent from known-models was never offered by the Desktop picker: it is
+            # new, not hidden, so keep its whole discovered model list. A provider that has known
+            # entries but no visible ones was judged and hidden by the user; drop it.
+            if judged:
+                continue
+            allowed = {m.id for m in entry.models}
         entry.filtered = True
         # Hidden = judged once (in known-models) and not visible. A model the user has never been
-        # shown falls through to visible, exactly as the Desktop picker treats it.
-        judged = _visible_for(entry, known_all)
+        # shown falls through to visible, exactly as the Desktop picker treats it. Do not append
+        # unknown visible ids to a discovered provider: that resurrects a model the provider has
+        # removed.
         entry.models = [m for m in entry.models if m.id in allowed or m.id not in judged]
-        for mid in sorted(allowed - {m.id for m in entry.models}):
-            entry.models.append(ModelEntry(mid))
         for m in entry.models:
             preset = presets.get((entry.id.lower(), m.id))
             if preset:
@@ -342,8 +386,13 @@ def apply_desktop_filter(entries: list[ProviderEntry]) -> list[ProviderEntry]:
                 m.preset_tier = tier if tier and tier != "normal" else None
         if entry.models:
             kept.append(entry)
+            seen[entry.id.lower()] = entry
     for prov, models in visible.items():
         if prov in seen or not models:
+            continue
+        # A visible provider that discovery did not find is usually a removed plugin or a stale
+        # picker entry. Do not advertise it unless core can still resolve credentials for it.
+        if not provider_is_routable(prov):
             continue
         entry = ProviderEntry(id=prov, label=prov, kind="catalog", models=[], filtered=True)
         for mid in sorted(models):
@@ -360,20 +409,26 @@ def apply_desktop_filter(entries: list[ProviderEntry]) -> list[ProviderEntry]:
 def _catalog_provider_models(pid: str) -> list[ModelEntry]:
     from hermes_cli.models import cached_provider_model_ids, static_catalog
 
+    # A provider cache entry is the refresh result and is authoritative for additions AND removals.
+    # An explicit empty list means the provider currently has no models; do not fall back to a
+    # TTL-cached or static list and resurrect them. Only a missing entry falls back.
+    cache_entry = _read_models_cache().get(pid)
+    has_cache_models = isinstance(cache_entry, dict) and isinstance(cache_entry.get("models"), list)
     ids: list[str] = []
-    try:
-        ids = list(cached_provider_model_ids(pid, non_blocking=True) or [])
-    except Exception:
-        ids = []
-    if not ids:
-        ids = _cache_file_models(pid)
-    if not ids:
+    if has_cache_models:
+        ids = [str(mid) for mid in cache_entry["models"] if mid]
+    else:
         try:
-            ids = [
-                str(m.get("id")) for m in (static_catalog(pid) or []) if isinstance(m, dict) and m.get("id")
-            ]
+            ids = list(cached_provider_model_ids(pid, non_blocking=True) or [])
         except Exception:
             ids = []
+        if not ids:
+            try:
+                ids = [
+                    str(m.get("id")) for m in (static_catalog(pid) or []) if isinstance(m, dict) and m.get("id")
+                ]
+            except Exception:
+                ids = []
     return [ModelEntry(mid) for mid in ids if mid]
 
 
@@ -381,15 +436,7 @@ def _cached_catalog_providers() -> list[str]:
     """Providers present in $HERMES_HOME/provider_models_cache.json — the ones whose model list was
     fetched with working credentials. This catches providers `_provider_has_credentials` misses,
     e.g. an Anthropic login borrowed from Claude Code."""
-    import json
-    import os
-
-    path = Path(os.environ.get("HERMES_HOME", str(Path.home() / ".hermes"))) / "provider_models_cache.json"
-    try:
-        data = json.loads(path.read_text())
-    except Exception:
-        return []
-    return [str(k) for k in data if isinstance(k, str) and not k.startswith("custom:")]
+    return [str(k) for k in _read_models_cache() if isinstance(k, str) and not k.startswith("custom:")]
 
 
 def provider_is_routable(name: str) -> bool:
@@ -427,9 +474,13 @@ def build_catalog(
         available = []
     by_id = {str(r.get("id")): r for r in available}
     candidates = [row for row in available if row.get("authenticated")]
-    candidates += [
-        {"id": pid, "label": pid, "aliases": []} for pid in _cached_catalog_providers() if pid in by_id
-    ]
+    for pid in _cached_catalog_providers():
+        if pid in by_id:
+            candidates.append(by_id[pid])
+        elif provider_is_routable(pid):
+            # A provider that refreshed its model cache but is not in the static/authenticated list
+            # is new (or a plugin provider). Include it only when core can actually resolve it.
+            candidates.append({"id": pid, "label": pid, "aliases": []})
     for row in candidates + [{"id": str(x), "label": str(x), "aliases": []} for x in extra_providers]:
         pid = str(row.get("id") or "")
         if not pid or pid == "custom" or pid.lower() in entries:

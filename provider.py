@@ -55,6 +55,7 @@ def get_catalog(settings: Mapping[str, Any], force: bool = False) -> list[cat.Pr
             tuple(sorted(str(x) for x in (settings.get("deny_providers") or []))),
             tuple(sorted(str(x) for x in (settings.get("extra_providers") or []))),
             bool(settings.get("respect_desktop_filter", True)),
+            cat.catalog_inputs_fingerprint(),
         )
     )
     now = time.time()

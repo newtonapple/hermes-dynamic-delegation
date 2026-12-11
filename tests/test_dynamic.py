@@ -296,9 +296,12 @@ def test_filter_narrows_models_and_keeps_preset_effort(tmp_path, monkeypatch):
             "anthropic::claude-sonnet-5-5",
             "pi-codex::gpt-6-luna",
             "pi-codex::gpt-5.6-luna",
+            "og-home::qwen3.8-27b-ninfer",
+            "fireworks::accounts/fireworks/models/glm-5p3-flash",
         ],
     )
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(cat, "provider_is_routable", lambda *_: True)
     entries = cat.apply_desktop_filter(
         _catalog()
         + [
@@ -342,6 +345,77 @@ def test_filter_blocks_the_routable_provider_fallback(tmp_path, monkeypatch):
         cat.resolve("some-provider-i-can-authenticate/x", entries)
 
 
+def test_a_new_provider_without_a_picker_entry_is_kept(tmp_path, monkeypatch):
+    """Adding a provider plugin must not require a Desktop picker edit first: a provider with no
+    visible and no known entries arrived after the last curation, so its models stay visible."""
+    _write_ui_prefs(
+        tmp_path,
+        visible=["anthropic::claude-haiku-5-5"],
+        known=["anthropic::claude-haiku-5-5", "anthropic::claude-opus-5-5"],
+    )
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    entries = cat.apply_desktop_filter(
+        _catalog()
+        + [
+            cat.ProviderEntry(
+                id="agy",
+                label="agy",
+                kind="catalog",
+                models=[cat.ModelEntry("gemini-4-neon"), cat.ModelEntry("gemini-4-carbon")],
+            )
+        ]
+    )
+    agy = next(e for e in entries if e.id == "agy")
+    assert {m.id for m in agy.models} == {"gemini-4-neon", "gemini-4-carbon"}
+
+
+def test_a_stale_visible_provider_is_not_advertised(tmp_path, monkeypatch):
+    """A removed provider can linger in ui-preferences. The picker entry alone is not proof that
+    core can resolve it, so the filter must not re-add it."""
+    _write_ui_prefs(
+        tmp_path,
+        visible=["antigravity-acp::gemini-4-neon"],
+        known=["antigravity-acp::gemini-4-neon"],
+    )
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(cat, "provider_is_routable", lambda *_: False)
+    assert cat.apply_desktop_filter([]) == []
+
+
+def test_a_removed_model_is_not_resurrected_from_the_picker(tmp_path, monkeypatch):
+    """visible-models can lag a provider refresh. Discovery is authoritative for a known provider,
+    so a model the provider removed must disappear instead of being appended back."""
+    _write_ui_prefs(
+        tmp_path,
+        visible=["anthropic::claude-haiku-5-5", "anthropic::claude-retired-9"],
+        known=["anthropic::claude-haiku-5-5", "anthropic::claude-retired-9"],
+    )
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    entries = cat.apply_desktop_filter(_catalog())
+    anthropic = next(e for e in entries if e.id == "anthropic")
+    ids = {m.id for m in anthropic.models}
+    assert "claude-haiku-5-5" in ids
+    assert "claude-retired-9" not in ids
+
+
+def test_provider_cache_file_is_authoritative_for_removed_models(tmp_path, monkeypatch):
+    import json
+
+    (tmp_path / "provider_models_cache.json").write_text(
+        json.dumps({"agy": {"models": ["gemini-4-neon"]}})
+    )
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    assert [m.id for m in cat._catalog_provider_models("agy")] == ["gemini-4-neon"]
+
+
+def test_an_explicit_empty_provider_cache_stays_empty(tmp_path, monkeypatch):
+    import json
+
+    (tmp_path / "provider_models_cache.json").write_text(json.dumps({"agy": {"models": []}}))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    assert cat._catalog_provider_models("agy") == []
+
+
 def test_no_filter_file_leaves_the_catalog_alone(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     entries = cat.apply_desktop_filter(_catalog())
@@ -366,8 +440,33 @@ def test_a_profile_home_reads_the_machine_root_store(tmp_path, monkeypatch):
 # --- the provider, on core's real code paths ---------------------------------------------------
 
 
+def test_catalog_cache_rebuilds_when_a_model_input_changes(monkeypatch):
+    """A provider/model refresh writes a cache file. The in-process catalog must notice it before
+    the TTL expires, so a new provider or model appears without a Hermes restart."""
+    provider = _pkg.provider
+    provider._cache.update(ts=0.0, catalog=[], key=None)
+    calls: list[dict] = []
+    entry = cat.ProviderEntry(id="agy", label="agy", kind="catalog", models=[cat.ModelEntry("gemini-4-neon")])
+
+    def _build(**kwargs: object) -> list[cat.ProviderEntry]:
+        calls.append(kwargs)
+        return [entry]
+
+    monkeypatch.setattr(cat, "build_catalog", _build)
+    monkeypatch.setattr(cat, "catalog_inputs_fingerprint", lambda: ("v1",))
+    settings = {"catalog_ttl_seconds": 3600}
+    provider.get_catalog(settings)
+    provider.get_catalog(settings)
+    assert len(calls) == 1
+    monkeypatch.setattr(cat, "catalog_inputs_fingerprint", lambda: ("v2",))
+    provider.get_catalog(settings)
+    assert len(calls) == 2
+    provider._cache.update(ts=0.0, catalog=[], key=None)
+
+
 @pytest.mark.skipif(not CORE, reason="needs Hermes core importable")
 def test_core_accepts_the_free_form_parameter_and_the_route_it_returns():
+    pytest.importorskip("tools.delegate_tool_routes")
     from tools.delegate_tool_routes import (
         _check_backend_effort,
         _clean_route,

@@ -216,16 +216,38 @@ hermes plugins install <path-or-repo> --enable
 hermes config set delegation.backend dynamic
 ```
 
-Plugins load per process, so a running gateway never picks up a new one. Restart it, then start a new
-session: Hermes builds the `delegate_task` schema when a session starts, and a running chat keeps the
-tool set it was built with.
+Plugins load per process, so installing or updating plugin code still needs a Hermes restart. A
+model-list refresh does not: the catalog fingerprints its inputs and rebuilds itself. Hermes builds
+the `delegate_task` schema when a session starts, so a running chat keeps the tool set it was built
+with; see [Model list freshness](#model-list-freshness) and [Limits](#limits).
+
+## Model list freshness
+
+The catalog is refreshed from data, not only from a timer. Each `get_catalog()` call fingerprints
+`provider_models_cache.json`, `ui-preferences.json`, `config.yaml`, `.env` and the plugin directories.
+A change to any of them invalidates the in-process catalog immediately, so a model-list refresh is
+enough for the next route to see it.
+
+- `provider_models_cache.json` is authoritative for provider model additions and removals. An
+  explicit empty model list hides that provider instead of falling back to a stale cached list.
+- A newly added provider with no Desktop visible/known entries is included with its discovered
+  models, so it works before a picker edit.
+- A provider that remains only in the Desktop picker after its plugin was removed is ignored unless
+  core can still resolve credentials for it.
+- `agy` follows the same path: refresh its model list in Hermes, and the next route sees models the
+  CLI added or drops models the CLI removed. No gateway or Desktop restart is needed.
+
+Installing or removing a provider **plugin** is different from refreshing provider data: Hermes must
+load or unload that plugin in its process. Once loaded, dynamic delegation sees its models without a
+separate restart.
 
 ## The Desktop model filter
 
 Routable models are the ones you show in the Desktop model picker, not the full provider catalog. A
-model you hid is refused, and the message says why. A provider with nothing visible drops out of the
-list the agent sees. Your per-model picker settings (effort and service tier) apply when a spec names
-no `@effort`.
+model you hid is refused, and the message says why. A provider with nothing visible normally drops
+out, except a provider that has never been offered in the picker: that one is treated as new and
+keeps its discovered models. Your per-model picker settings (effort and service tier) apply when a
+spec names no `@effort`.
 
 The filter is a Desktop preference, and the CLI has none: `hermes model` and `/model` list the full
 catalog. This plugin reads the same file from every surface, so subagent routing is filtered in the
@@ -287,9 +309,15 @@ plain file copy, not a symlink, so an iCloud eviction cannot empty a module behi
   clamp it to `max`.
 - A provider with no discoverable model list is not offered. Custom providers read `config.yaml` plus
   the endpoint catalog cache; `extra_providers` forces an id in.
-- Route changes apply to new sessions. A running chat's tool schema is part of its prompt cache.
+- Route resolution is per call, so a running session with `delegate_task` sees refreshed providers and
+  models. Its `delegate_task` schema description is fixed when the session starts, so a new provider
+  may not be advertised there; `dynamic_delegation_models` lists and refreshes the live catalog. A
+  session built without the `delegation` toolset cannot gain `delegate_task` without a new session.
 
 ## Tests
+
+35 tests. The catalog freshness, new-provider, removed-provider and removed-model cases are covered
+alongside the original route grammar and resolution suite.
 
 ```bash
 python -m pytest -q
