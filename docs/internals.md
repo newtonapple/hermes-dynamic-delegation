@@ -158,7 +158,7 @@ list is kept empty instead of falling back.
 
 ## Tests
 
-35 tests. The catalog freshness, new-provider, removed-provider and removed-model cases run with
+37 tests. The catalog freshness, new-provider, removed-provider and removed-model cases run with
 fixture stores. The core-integration cases import real core functions
 (`_declared_parameters`, `_param_error`, `_check_backend_effort`, `_clean_route`,
 `DynamicDelegationProvider.route_task`) and skip when Hermes is not importable. The Desktop-filter

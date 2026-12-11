@@ -302,14 +302,7 @@ def test_filter_narrows_models_and_keeps_preset_effort(tmp_path, monkeypatch):
     )
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(cat, "provider_is_routable", lambda *_: True)
-    entries = cat.apply_desktop_filter(
-        _catalog()
-        + [
-            cat.ProviderEntry(
-                id="pi-codex", label="pi-codex", kind="custom", models=[cat.ModelEntry("gpt-5.6-luna")]
-            )
-        ]
-    )
+    entries = cat.apply_desktop_filter(_catalog())
     by_id = {e.id: e for e in entries}
     assert sorted(m.id for m in by_id["anthropic"].models) == ["claude-haiku-5-5", "claude-opus-5-5"]
     assert by_id["anthropic"].filtered is True
@@ -379,6 +372,35 @@ def test_a_stale_visible_provider_is_not_advertised(tmp_path, monkeypatch):
     )
     monkeypatch.setenv("HERMES_HOME", str(tmp_path))
     monkeypatch.setattr(cat, "provider_is_routable", lambda *_: False)
+    assert cat.apply_desktop_filter([]) == []
+
+
+def test_an_empty_provider_is_not_resurrected_from_the_picker(tmp_path, monkeypatch):
+    """A provider refresh can leave an explicit empty model list. Its visible picker entries must
+    not turn that back into a route."""
+    _write_ui_prefs(
+        tmp_path,
+        visible=["anthropic::claude-haiku-5-5", "agy::gemini-4-neon"],
+        known=["anthropic::claude-haiku-5-5"],
+    )
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    entries = cat.apply_desktop_filter(
+        [cat.ProviderEntry(id="agy", label="agy", kind="catalog", models=[])]
+    )
+    assert all(e.id != "agy" for e in entries)
+
+
+def test_an_empty_provider_is_not_added_from_the_picker(tmp_path, monkeypatch):
+    import json
+
+    _write_ui_prefs(
+        tmp_path,
+        visible=["agy::gemini-4-neon"],
+        known=["agy::gemini-4-neon"],
+    )
+    (tmp_path / "provider_models_cache.json").write_text(json.dumps({"agy": {"models": []}}))
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setattr(cat, "provider_is_routable", lambda *_: True)
     assert cat.apply_desktop_filter([]) == []
 
 

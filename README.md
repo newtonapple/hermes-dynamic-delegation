@@ -316,7 +316,7 @@ plain file copy, not a symlink, so an iCloud eviction cannot empty a module behi
 
 ## Tests
 
-35 tests. The catalog freshness, new-provider, removed-provider and removed-model cases are covered
+37 tests. The catalog freshness, new-provider, removed-provider and removed-model cases are covered
 alongside the original route grammar and resolution suite.
 
 ```bash

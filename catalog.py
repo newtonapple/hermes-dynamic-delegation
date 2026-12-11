@@ -384,15 +384,25 @@ def apply_desktop_filter(entries: list[ProviderEntry]) -> list[ProviderEntry]:
                 m.preset_effort = str(preset.get("effort") or "") or None
                 tier = str(preset.get("serviceTier") or "")
                 m.preset_tier = tier if tier and tier != "normal" else None
+        # Mark every discovered provider as seen, even when its refreshed model list is empty:
+        # a visible-only fallback here would resurrect models the provider just removed.
+        seen[entry.id.lower()] = entry
         if entry.models:
             kept.append(entry)
-            seen[entry.id.lower()] = entry
     for prov, models in visible.items():
         if prov in seen or not models:
             continue
         # A visible provider that discovery did not find is usually a removed plugin or a stale
         # picker entry. Do not advertise it unless core can still resolve credentials for it.
         if not provider_is_routable(prov):
+            continue
+        cache_entry = _read_models_cache().get(prov)
+        if (
+            isinstance(cache_entry, dict)
+            and isinstance(cache_entry.get("models"), list)
+            and not cache_entry["models"]
+        ):
+            # An explicit empty refresh result is authoritative; the picker entry is stale.
             continue
         entry = ProviderEntry(id=prov, label=prov, kind="catalog", models=[], filtered=True)
         for mid in sorted(models):
